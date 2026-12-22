@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg19
+    container_name: fintech-postgres
+    environment:
+      POSTGRES_DB: rag
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag
+    ports:
+      - "${RAG_POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  ollama:
+    image: ollama/ollama:0.40.25
+    container_name: fintech-ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # One-shot job: makes sure the nomic-embed-text embedding model is present in Ollama.
+  ollama-pull:
+    image: ollama/ollama:0.40.25
+    container_name: fintech-ollama-pull
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: ["/bin/ollama", "pull", "nomic-embed-text"]
+    restart: "no"
+
+volumes:
+  postgres_data:
+  ollama_data:

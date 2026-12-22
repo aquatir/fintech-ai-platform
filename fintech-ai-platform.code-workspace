@@ -1,0 +1,21 @@
+{
+  "folders": [
+    {
+      "name": "fintech-ai-platform",
+      "path": "."
+    },
+    {
+      "name": "rag-service",
+      "path": "rag-service"
+    },
+    {
+      "name": "rag-service-python",
+      "path": "rag-service-python"
+    },
+    {
+      "name": "corpus",
+      "path": "corpus"
+    }
+  ],
+  "settings": {}
+}

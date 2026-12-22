@@ -1,0 +1,36 @@
+spring:
+  application:
+    name: rag-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/rag}
+    username: ${DB_USER:rag}
+    password: ${DB_PASSWORD:rag}
+  flyway:
+    enabled: true
+  ai:
+    model:
+      # Only embeddings are needed for the VectorStore; no chat or decision model is used.
+      chat: none
+      decision: none
+      embedding: ollama
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+      embedding:
+        model: ${OLLAMA_EMBEDDING_MODEL:nomic-embed-text}
+      init:
+        # Pull the embedding model into Ollama on first startup if it is missing.
+        pull-model-strategy: when_missing
+        timeout: 10m
+        chat:
+          include: false
+        decision:
+          include: false
+    vectorstore:
+      type: pgvector
+      pgvector:
+        # Flyway owns the schema: V1 enables the vector extension, V2 creates the
+        # vector_store table and its HNSW index. PgVectorStore only validates it.
+        initialize-schema: false
+        schema-validation: true
+        # Output dimensions of nomic-embed-text; must match vector(768) in V2.
+        dimensions: 768
