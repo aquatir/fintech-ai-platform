@@ -2,7 +2,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from rag_service.chunking import TextChunk, chunk_pages, extract_pdf_pages
+from rag_service.chunking import TextChunk, chunk_pages, extract_pdf
 from rag_service.embedded_files import (
     EmbeddedFile,
     EmbeddedFilesRepository,
@@ -40,9 +40,10 @@ def prepare_pdf(
 
     file_bytes = pdf_path.read_bytes()
     content_sha256 = compute_content_sha256(file_bytes)
-    pages = extract_pdf_pages(pdf_path)
+    pages, headings = extract_pdf(pdf_path)
     chunks = chunk_pages(
         pages,
+        headings=headings,
         chunk_tokens=chunk_tokens,
         chunk_overlap=chunk_overlap,
         encoding_name=encoding_name,
@@ -62,6 +63,7 @@ def build_documents(chunks: list[TextChunk], *, file_id: uuid.UUID) -> list[Docu
                 file_id=file_id,
                 chunk_id=chunk.chunk_id,
                 page=chunk.page,
+                section_title=chunk.section_title,
             ),
         )
         for chunk in chunks

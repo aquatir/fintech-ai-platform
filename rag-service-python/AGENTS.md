@@ -82,6 +82,7 @@ uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Ruleboo
 
 - `src/rag_service/metadata.py` is the single source of truth for `vector_store.metadata`:
   - `ChunkMetadata(BaseModel)` with `ConfigDict(extra="forbid", frozen=True)`: `file_id: UUID` and `chunk_id: str` (non-empty) are required; `section_title`, `source_url`, `page` (`>= 0`) are optional and default to `None`.
+  - `section_title` is populated from the PDF outline (bookmarks) via `chunking.extract_pdf` / `chunk_pages`: outline titles are matched to page text lines (whitespace-normalized, multiline headings supported), and each chunk gets the heading active at its first token. File-placeholder outline entries ending in `.pdf` are ignored; PDFs without an outline leave `section_title` as `None`. `source_url` is still not populated.
   - Unknown keys, missing required fields, and wrong types raise `pydantic.ValidationError` on construction / `ChunkMetadata.model_validate(...)`.
   - Stored JSON uses `doc.metadata.model_dump(mode="json", exclude_none=True)` (UUID becomes a string, `None` fields omitted); rows read back use `ChunkMetadata.model_validate(row["metadata"] or {})`.
 - `Document.metadata` is typed as `ChunkMetadata`; `pgvector` metadata is a Pydantic object in Python and JSON in Postgres.

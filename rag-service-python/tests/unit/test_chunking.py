@@ -1,6 +1,6 @@
 import pytest
 
-from rag_service.chunking import PageText, chunk_pages
+from rag_service.chunking import Heading, PageText, chunk_pages
 from rag_service.ingest_cli import main
 
 
@@ -43,6 +43,19 @@ def test_chunk_pages_tracks_starting_page() -> None:
         "four five",
         "six",
     ]
+
+
+def test_chunk_pages_assigns_section_titles_from_headings() -> None:
+    pages = [
+        PageText(page_number=1, text="alpha beta gamma"),
+        PageText(page_number=2, text="delta epsilon zeta"),
+    ]
+    headings = [Heading(title="delta epsilon zeta", page=2, level=1)]
+
+    chunks = chunk_pages(pages, headings=headings, chunk_tokens=4, chunk_overlap=0)
+
+    assert chunks[0].section_title is None
+    assert chunks[1].section_title == "delta epsilon zeta"
 
 
 def test_chunk_pages_rejects_invalid_parameters() -> None:
