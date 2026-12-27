@@ -11,6 +11,7 @@ def test_adds_document_and_finds_it_by_similarity(
     embedded_file, created = embedded_files.register_if_absent(
         file_name="regulatory/test-doc.txt",
         content_sha256=compute_content_sha256(content.encode("utf-8")),
+        model_name="nomic-embed-text",
     )
     assert created is True
 

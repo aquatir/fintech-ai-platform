@@ -77,4 +77,32 @@ def test_alembic_creates_embedded_files_table_with_expected_columns(
     assert column_types["id"] == "uuid"
     assert column_types["file_name"] == "text"
     assert column_types["content_sha256"] == "text"
+    assert column_types["model_name"] == "text"
     assert column_types["stored_at"] == "timestamp with time zone"
+
+
+def test_alembic_has_unique_content_model_index(database_url: str) -> None:
+    with psycopg.connect(database_url, row_factory=tuple_row) as conn:
+        new_index = conn.execute(
+            """
+            SELECT indexdef
+            FROM pg_indexes
+            WHERE schemaname = 'public'
+              AND tablename = 'embedded_files'
+              AND indexname = 'embedded_files_content_sha256_model_name_uidx'
+            """
+        ).fetchone()
+        old_index = conn.execute(
+            """
+            SELECT count(*)
+            FROM pg_indexes
+            WHERE schemaname = 'public'
+              AND tablename = 'embedded_files'
+              AND indexname = 'embedded_files_content_sha256_idx'
+            """
+        ).fetchone()
+
+    assert new_index is not None
+    assert "UNIQUE" in new_index[0].upper()
+    assert old_index is not None
+    assert old_index[0] == 0

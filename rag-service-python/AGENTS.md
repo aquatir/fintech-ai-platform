@@ -5,10 +5,10 @@
 - Python 3.13 managed by `uv` (`.python-version`; `pyproject.toml` + `uv.lock`)
 - FastAPI + uvicorn, Pydantic settings
 - Explicit `psycopg` 3 + `pgvector` SQL (no ORM, no AI framework) for vector storage and cosine similarity search
-- Direct Ollama HTTP calls via `httpx` (`POST /api/embed`, model `nomic-embed-text`, 768 dimensions)
+- Direct Ollama HTTP calls via `httpx` (`POST /api/embed` with `nomic-embed-text`, 768 dimensions; `POST /api/chat` with `qwen3:1.7b` by default)
 - Alembic migrations under `alembic/versions/`; schema mirrors `rag-service` (Flyway)
 - Testing: pytest + Testcontainers (`pgvector/pgvector:pg19`)
-- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, Ollama on `11434` with `ollama-pull` pulling `nomic-embed-text`)
+- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, Ollama on `11434` with `ollama-pull` pulling `nomic-embed-text` and `${OLLAMA_CHAT_MODEL:-qwen3:1.7b}`; Ollama defaults to `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=10m` to keep both embedding and chat models warm; this needs Docker memory >= 6 GB, otherwise set `OLLAMA_MAX_LOADED_MODELS=1` to avoid OOM kills)
 - Run locally: `../run-rag-service-python.sh` (FastAPI on port `8000`)
 
 ## Commands
@@ -19,7 +19,35 @@ uv run pytest tests/unit                 # unit tests only, no Docker
 uv run pytest                            # unit + integration tests (Docker required)
 uv run alembic upgrade head              # apply migrations to DB_URL (default local Postgres from compose)
 uv run uvicorn rag_service.main:app --port 8000
+uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Rulebook-v1.2.pdf --mode=DRY --skip=100 --show=10
+uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Rulebook-v1.2.pdf --mode=PROD
 ```
+
+## PDF ingestion CLI
+
+`ingest-pdf` (entry point `rag_service.ingest_cli:main`) reads a PDF with `pypdf`, splits it into token chunks with `tiktoken` (`cl100k_base`), and supports:
+
+- `--file <path>` — PDF file to ingest (required).
+- `--mode DRY|PROD|DELETE` — `DRY` (default) prints selected chunks and never connects to Postgres/Ollama; `PROD` registers the file in `embedded_files` and stores chunks in `vector_store`; `DELETE` removes the file's `embedded_files` row(s) and matching `vector_store` chunks for the selected model (or `--model`) without parsing the PDF, printing deleted counts.
+- `--chunk-tokens <int>` (default `500`) and `--chunk-overlap <int>` (default `50`).
+- `--skip <int>` (default `0`) and `--show <int>` (default `10`) — DRY mode only, select chunks after skipping.
+- `--batch-size <int>` (default `8`) — PROD mode embedding batch size. On CPU-only Ollama, 32-chunk batches can exceed the HTTP read timeout; `OLLAMA_EMBEDDING_TIMEOUT` (default `300` seconds) controls the embedding client timeout. If a batch fails, partially stored chunks and the `embedded_files` row are cleaned up automatically.
+- `--progress-interval <seconds>` (default `10`) — PROD mode progress output interval; prints `done/total`, remaining chunks, elapsed, speed (chunks/s), and ETA to stdout with flush after each batch (throttled to the interval, plus initial and final lines).
+- `--model <name>` — overrides `OLLAMA_EMBEDDING_MODEL` for the `embedded_files.model_name` and embeddings.
+
+`ingest_pdf_prod` is idempotent per `(content_sha256, model_name)`; re-running with the same content and model skips ingestion, while a new model re-chunks and stores a new `embedded_files` row.
+
+## Q&A endpoint (`POST /ask`)
+
+`POST /ask` accepts `{"question": "...", "top_k": 5}` (`top_k` optional, `1..20`, default from `DEFAULT_TOP_K` / `Settings.default_top_k = 5`), retrieves top-K chunks from `vector_store` using `PgVectorStore.similarity_search`, and calls Ollama `/api/chat` with `OLLAMA_CHAT_MODEL` (default `qwen3:1.7b`). The response is `{"answer": str, "citations": [{chunk_id, file_id, page, section_title, similarity, excerpt}], "model": str}`; the prompt requires inline `[chunk_id]` citations and refuses when retrieved context is empty (in which case the chat model is not called).
+
+```bash
+curl -s -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the target maximum execution time for an SCT Inst Transaction?", "top_k": 5}' | jq .
+```
+
+`src/rag_service/chat.py` holds the `ChatClient` protocol and `OllamaChatClient`; `src/rag_service/qa.py` holds `AskRequest`, `AskResponse`, `Citation`, `build_messages`, and `QaService`. `main.py` creates clients in the FastAPI `lifespan` and exposes `get_qa_service` as a dependency so tests override it with deterministic fakes. `GET /health` returns `{"status": "ok"}`. Ollama failures in `POST /ask` map to HTTP errors: timeout -> `504`, Ollama non-2xx -> `502`, unreachable -> `503`. Timeouts are configurable via `OLLAMA_EMBEDDING_TIMEOUT` and `OLLAMA_CHAT_TIMEOUT` (default `300` seconds each). `OLLAMA_CHAT_THINK` (default `false`) controls the Ollama `think` flag so qwen3 does not spend minutes generating hidden reasoning tokens; set it to `true` to enable thinking.
 
 ## Testing rules
 
@@ -59,6 +87,7 @@ uv run uvicorn rag_service.main:app --port 8000
 - `0001_enable_pgvector` runs `CREATE EXTENSION IF NOT EXISTS vector`.
 - `0002_create_vector_store` creates `public.vector_store` (`id uuid PRIMARY KEY`, `content text`, `metadata json`, `embedding vector(768)`) and HNSW cosine index `spring_ai_vector_index`.
 - `0003_create_embedded_files` creates `public.embedded_files` (`id uuid PRIMARY KEY`, `file_name text NOT NULL UNIQUE`, `content_sha256 text NOT NULL` with lowercase 64-hex check, `stored_at timestamptz NOT NULL DEFAULT now()`) plus an index on `content_sha256`. This table is Python-service ingestion bookkeeping; `rag-service` (Java) does not have it.
+- `0004_embedded_files_model_name` adds `model_name text NOT NULL` to `embedded_files`, drops the UNIQUE constraint on `file_name` and the old `content_sha256` index, and creates the UNIQUE index `embedded_files_content_sha256_model_name_uidx` on `(content_sha256, model_name)` so the same content can be re-embedded with a different model.
 - Keep the `vector_store` schema aligned with `rag-service` (`src/main/resources/db/migration/`) and with `EMBEDDING_DIMENSIONS` (768 for `nomic-embed-text`).
 - If you change embedding model dimensions, add a new migration, re-embed all documents, and update `EMBEDDING_DIMENSIONS`.
 
@@ -66,8 +95,9 @@ uv run uvicorn rag_service.main:app --port 8000
 
 - `src/rag_service/metadata.py` is the single source of truth for `vector_store.metadata`:
   - `ChunkMetadata(BaseModel)` with `ConfigDict(extra="forbid", frozen=True)`: `file_id: UUID` and `chunk_id: str` (non-empty) are required; `section_title`, `source_url`, `page` (`>= 0`) are optional and default to `None`.
+  - `section_title` is populated from the PDF outline (bookmarks) via `chunking.extract_pdf` / `chunk_pages`: outline titles are matched to page text lines (whitespace-normalized, multiline headings supported), and each chunk gets the heading active at its first token. File-placeholder outline entries ending in `.pdf` are ignored; PDFs without an outline leave `section_title` as `None`. `source_url` is still not populated.
   - Unknown keys, missing required fields, and wrong types raise `pydantic.ValidationError` on construction / `ChunkMetadata.model_validate(...)`.
   - Stored JSON uses `doc.metadata.model_dump(mode="json", exclude_none=True)` (UUID becomes a string, `None` fields omitted); rows read back use `ChunkMetadata.model_validate(row["metadata"] or {})`.
 - `Document.metadata` is typed as `ChunkMetadata`; `pgvector` metadata is a Pydantic object in Python and JSON in Postgres.
 - Every chunk's `metadata["file_id"]` is the string form of the `embedded_files.id` it belongs to.
-- `src/rag_service/embedded_files.py` has `EmbeddedFile`, `compute_content_sha256(bytes)`, and `EmbeddedFilesRepository` (`find_by_file_name`, `find_by_content_sha256`, `register_if_absent`). Use `register_if_absent` to check whether a file was already embedded and to get its id; compare `content_sha256` to detect changed file content under the same file name.
+- `src/rag_service/embedded_files.py` has `EmbeddedFile` (including `model_name`), `compute_content_sha256(bytes)`, and `EmbeddedFilesRepository` (`find_by_file_name`, `find_by_content_sha256`, `find_by_content_sha256_and_model`, `register_if_absent`). `register_if_absent` is keyed on `(content_sha256, model_name)`; same content with a new model creates a new row, while an existing `(content_sha256, model_name)` returns `created=False`.

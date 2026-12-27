@@ -1,9 +1,80 @@
-from fastapi import FastAPI
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-app = FastAPI(title="rag-service-python")
+from rag_service.chat import OllamaChatClient
+from rag_service.config import get_settings
+from rag_service.embeddings import OllamaEmbeddingClient
+from rag_service.qa import AskRequest, AskResponse, QaService
+from rag_service.vector_store import PgVectorStore
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    embedding_client = OllamaEmbeddingClient(
+        base_url=settings.ollama_base_url,
+        model=settings.ollama_embedding_model,
+        dimensions=settings.embedding_dimensions,
+        timeout=settings.ollama_embedding_timeout,
+    )
+    chat_client = OllamaChatClient(
+        base_url=settings.ollama_base_url,
+        model=settings.ollama_chat_model,
+        timeout=settings.ollama_chat_timeout,
+        think=settings.ollama_chat_think,
+    )
+    app.state.qa_service = QaService(
+        vector_store=PgVectorStore(settings.db_url, embedding_client),
+        chat_client=chat_client,
+        default_top_k=settings.default_top_k,
+    )
+    app.state.embedding_client = embedding_client
+    app.state.chat_client = chat_client
+    try:
+        yield
+    finally:
+        embedding_client.close()
+        chat_client.close()
+
+
+app = FastAPI(title="rag-service-python", lifespan=lifespan)
+
+
+def get_qa_service(request: Request) -> QaService:
+    return request.app.state.qa_service
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @app.get("/hello", response_class=PlainTextResponse)
 def hello() -> str:
     return "Hello, World"
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(
+    payload: AskRequest,
+    qa_service: QaService = Depends(get_qa_service),
+) -> AskResponse:
+    try:
+        return qa_service.ask(payload.question, top_k=payload.top_k)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504, detail="Ollama request timed out"
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama returned HTTP {exc.response.status_code}",
+        ) from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=503, detail="Ollama is unreachable"
+        ) from exc
