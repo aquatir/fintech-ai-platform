@@ -13,9 +13,25 @@ Learning monorepo for a fintech AI platform: RAG, evals, regulated AI, and agent
 
 ## Python RAG service quickstart
 
-All commands below are run from the repository root unless stated otherwise.
+### Run the app
 
-### 1. Start Docker Compose and load models
+The proper way to run the Python RAG service is from the repository root:
+
+```bash
+./run-rag-service-python.sh
+```
+
+The script starts Postgres + Ollama with Docker Compose, waits for them to be
+healthy, waits for the model pull job, verifies Ollama is reachable, runs
+`uv sync` and `uv run alembic upgrade head`, then starts FastAPI on
+`http://localhost:8000`. Override defaults with environment variables such as
+`OLLAMA_CHAT_MODEL`, `RAG_POSTGRES_PORT`, `OLLAMA_PORT`, and `RAG_PYTHON_PORT`.
+
+The manual steps below show the individual pieces (useful for debugging or
+running ingestion separately). All commands are run from the repository root
+unless stated otherwise.
+
+### 1. Start Docker Compose and load models (manual)
 
 Run Compose from the repository root (or pass `-p fintech-ai-platform` / set
 `COMPOSE_PROJECT_NAME=fintech-ai-platform`) so it uses the same Compose project
