@@ -1,6 +1,7 @@
 import hashlib
 import math
 import os
+import re
 import struct
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,9 +12,11 @@ from fastapi.testclient import TestClient
 from testcontainers.community.postgres import PostgresContainer
 
 from alembic import command
+from rag_service.chat import ChatClient, OllamaChatClient
 from rag_service.config import Settings
 from rag_service.embeddings import EmbeddingClient, OllamaEmbeddingClient
-from rag_service.main import app
+from rag_service.main import app, get_qa_service
+from rag_service.qa import QaService
 from rag_service.vector_store import PgVectorStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +63,27 @@ def postgres_container() -> Iterator[PostgresContainer]:
         yield postgres
 
 
+class DeterministicChatClient:
+    """Deterministic chat client for fast integration tests without Ollama."""
+
+    def __init__(self, model: str = "deterministic-chat") -> None:
+        self._model = model
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        prompt = messages[-1]["content"] if messages else ""
+        chunk_ids = list(
+            dict.fromkeys(re.findall(r"\[(chunk-[0-9a-z-]+)\]", prompt))
+        )
+        if not chunk_ids:
+            return "Deterministic answer with no citations."
+        citations = ", ".join(f"[{chunk_id}]" for chunk_id in chunk_ids[:3])
+        return f"Deterministic answer based on {citations}"
+
+
 @pytest.fixture(scope="session")
 def database_url(postgres_container: PostgresContainer) -> str:
     url = postgres_container.get_connection_url()
@@ -98,11 +122,40 @@ def embedding_client() -> Iterator[EmbeddingClient]:
 
 
 @pytest.fixture(scope="session")
+def chat_client() -> Iterator[ChatClient]:
+    settings = Settings()
+    use_ollama = os.getenv("TEST_OLLAMA", "false").lower() == "true"
+
+    if use_ollama:
+        client = OllamaChatClient(
+            base_url=settings.ollama_base_url,
+            model=settings.ollama_chat_model,
+        )
+        try:
+            yield client
+        finally:
+            client.close()
+    else:
+        yield DeterministicChatClient()
+
+
+@pytest.fixture(scope="session")
 def vector_store(database_url: str, embedding_client: EmbeddingClient) -> PgVectorStore:
     return PgVectorStore(database_url, embedding_client)
 
 
 @pytest.fixture(scope="session")
-def api_client() -> Iterator[TestClient]:
-    with TestClient(app) as client:
-        yield client
+def qa_service(
+    vector_store: PgVectorStore, chat_client: ChatClient
+) -> QaService:
+    return QaService(vector_store=vector_store, chat_client=chat_client)
+
+
+@pytest.fixture(scope="session")
+def api_client(qa_service: QaService) -> Iterator[TestClient]:
+    app.dependency_overrides[get_qa_service] = lambda: qa_service
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        app.dependency_overrides.pop(get_qa_service, None)

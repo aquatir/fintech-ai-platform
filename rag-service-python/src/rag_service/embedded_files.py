@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import psycopg
-from psycopg.rows import class_row
+from psycopg.rows import class_row, tuple_row
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,3 +116,45 @@ class EmbeddedFilesRepository:
                     f"for model '{model_name}'"
                 )
             return existing, False
+
+    def delete_by_file_name_and_model(
+        self,
+        *,
+        file_name: str,
+        model_name: str,
+    ) -> tuple[int, int]:
+        """Delete embedded_files rows for file_name/model and their vector chunks.
+
+        Returns (chunks_deleted, files_deleted).
+        """
+        with psycopg.connect(self._db_url, row_factory=tuple_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM public.embedded_files
+                    WHERE file_name = %s AND model_name = %s
+                    """,
+                    (file_name, model_name),
+                )
+                file_ids = [str(row[0]) for row in cur.fetchall()]
+                if not file_ids:
+                    return 0, 0
+
+                cur.execute(
+                    """
+                    DELETE FROM public.vector_store
+                    WHERE metadata->>'file_id' = ANY(%s)
+                    """,
+                    (file_ids,),
+                )
+                chunks_deleted = cur.rowcount
+                cur.execute(
+                    """
+                    DELETE FROM public.embedded_files
+                    WHERE file_name = %s AND model_name = %s
+                    """,
+                    (file_name, model_name),
+                )
+                files_deleted = cur.rowcount
+        return chunks_deleted, files_deleted

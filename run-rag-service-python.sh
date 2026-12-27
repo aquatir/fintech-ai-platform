@@ -4,11 +4,32 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Keep the same Compose project/volumes regardless of the caller's directory.
+export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-fintech-ai-platform}"
+
 export DB_URL="${DB_URL:-postgresql://rag:rag@localhost:${RAG_POSTGRES_PORT:-5433}/rag}"
 export OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://localhost:${OLLAMA_PORT:-11434}}"
 
 echo "Starting Postgres (pgvector) and Ollama with docker compose..."
 docker compose up -d
+
+compose_service_container_id() {
+  local service="$1"
+  docker compose ps -a --format json 2>/dev/null | python3 -c '
+import json
+import sys
+
+service = sys.argv[1]
+try:
+    containers = json.load(sys.stdin)
+except Exception:
+    containers = []
+for container in containers:
+    if container.get("Service") == service:
+        print(container.get("ID", ""))
+        break
+' "$service"
+}
 
 wait_for_healthy() {
   local service="$1"
@@ -17,7 +38,7 @@ wait_for_healthy() {
   local container_id status
 
   while true; do
-    container_id="$(docker compose ps -q "$service" 2>/dev/null || true)"
+    container_id="$(compose_service_container_id "$service")"
     if [ -n "$container_id" ]; then
       status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id" 2>/dev/null || echo starting)"
       if [ "$status" = "healthy" ]; then
@@ -44,7 +65,7 @@ wait_for_completion() {
   local container_id status exit_code
 
   while true; do
-    container_id="$(docker compose ps -a -q "$service" 2>/dev/null || true)"
+    container_id="$(compose_service_container_id "$service")"
     if [ -n "$container_id" ]; then
       status="$(docker inspect -f '{{.State.Status}}' "$container_id" 2>/dev/null || echo unknown)"
       exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$container_id" 2>/dev/null || echo 1)"

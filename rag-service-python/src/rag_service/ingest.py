@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from rag_service.metadata import ChunkMetadata
 from rag_service.vector_store import Document, PgVectorStore
 
 DRY_RUN_FILE_ID = uuid.UUID("00000000-0000-0000-0000-000000000000")
+
+ProgressCallback = Callable[[int, int], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -77,6 +80,7 @@ def ingest_pdf_prod(
     repository: EmbeddedFilesRepository,
     vector_store: PgVectorStore,
     batch_size: int = 32,
+    progress: ProgressCallback | None = None,
 ) -> ProdIngestResult:
     if batch_size <= 0:
         raise ValueError("batch_size must be > 0")
@@ -94,11 +98,24 @@ def ingest_pdf_prod(
         )
 
     documents = build_documents(prepared.chunks, file_id=embedded_file.id)
+    total = len(documents)
+    if progress is not None:
+        progress(0, total)
+
     stored = 0
-    for start in range(0, len(documents), batch_size):
-        batch = documents[start : start + batch_size]
-        vector_store.add(batch)
-        stored += len(batch)
+    try:
+        for start in range(0, total, batch_size):
+            batch = documents[start : start + batch_size]
+            vector_store.add(batch)
+            stored += len(batch)
+            if progress is not None:
+                progress(stored, total)
+    except Exception:
+        repository.delete_by_file_name_and_model(
+            file_name=prepared.file_name,
+            model_name=model_name,
+        )
+        raise
 
     return ProdIngestResult(
         embedded_file=embedded_file,

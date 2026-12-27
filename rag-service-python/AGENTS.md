@@ -5,10 +5,10 @@
 - Python 3.13 managed by `uv` (`.python-version`; `pyproject.toml` + `uv.lock`)
 - FastAPI + uvicorn, Pydantic settings
 - Explicit `psycopg` 3 + `pgvector` SQL (no ORM, no AI framework) for vector storage and cosine similarity search
-- Direct Ollama HTTP calls via `httpx` (`POST /api/embed`, model `nomic-embed-text`, 768 dimensions)
+- Direct Ollama HTTP calls via `httpx` (`POST /api/embed` with `nomic-embed-text`, 768 dimensions; `POST /api/chat` with `qwen3:1.7b` by default)
 - Alembic migrations under `alembic/versions/`; schema mirrors `rag-service` (Flyway)
 - Testing: pytest + Testcontainers (`pgvector/pgvector:pg19`)
-- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, Ollama on `11434` with `ollama-pull` pulling `nomic-embed-text`)
+- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, Ollama on `11434` with `ollama-pull` pulling `nomic-embed-text` and `${OLLAMA_CHAT_MODEL:-qwen3:1.7b}`; Ollama defaults to `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=10m` to keep both embedding and chat models warm; this needs Docker memory >= 6 GB, otherwise set `OLLAMA_MAX_LOADED_MODELS=1` to avoid OOM kills)
 - Run locally: `../run-rag-service-python.sh` (FastAPI on port `8000`)
 
 ## Commands
@@ -28,13 +28,26 @@ uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Ruleboo
 `ingest-pdf` (entry point `rag_service.ingest_cli:main`) reads a PDF with `pypdf`, splits it into token chunks with `tiktoken` (`cl100k_base`), and supports:
 
 - `--file <path>` — PDF file to ingest (required).
-- `--mode DRY|PROD` — `DRY` (default) prints selected chunks and never connects to Postgres/Ollama; `PROD` registers the file in `embedded_files` and stores chunks in `vector_store`.
+- `--mode DRY|PROD|DELETE` — `DRY` (default) prints selected chunks and never connects to Postgres/Ollama; `PROD` registers the file in `embedded_files` and stores chunks in `vector_store`; `DELETE` removes the file's `embedded_files` row(s) and matching `vector_store` chunks for the selected model (or `--model`) without parsing the PDF, printing deleted counts.
 - `--chunk-tokens <int>` (default `500`) and `--chunk-overlap <int>` (default `50`).
 - `--skip <int>` (default `0`) and `--show <int>` (default `10`) — DRY mode only, select chunks after skipping.
-- `--batch-size <int>` (default `32`) — PROD mode embedding batch size.
+- `--batch-size <int>` (default `8`) — PROD mode embedding batch size. On CPU-only Ollama, 32-chunk batches can exceed the HTTP read timeout; `OLLAMA_EMBEDDING_TIMEOUT` (default `300` seconds) controls the embedding client timeout. If a batch fails, partially stored chunks and the `embedded_files` row are cleaned up automatically.
+- `--progress-interval <seconds>` (default `10`) — PROD mode progress output interval; prints `done/total`, remaining chunks, elapsed, speed (chunks/s), and ETA to stdout with flush after each batch (throttled to the interval, plus initial and final lines).
 - `--model <name>` — overrides `OLLAMA_EMBEDDING_MODEL` for the `embedded_files.model_name` and embeddings.
 
 `ingest_pdf_prod` is idempotent per `(content_sha256, model_name)`; re-running with the same content and model skips ingestion, while a new model re-chunks and stores a new `embedded_files` row.
+
+## Q&A endpoint (`POST /ask`)
+
+`POST /ask` accepts `{"question": "...", "top_k": 5}` (`top_k` optional, `1..20`, default from `DEFAULT_TOP_K` / `Settings.default_top_k = 5`), retrieves top-K chunks from `vector_store` using `PgVectorStore.similarity_search`, and calls Ollama `/api/chat` with `OLLAMA_CHAT_MODEL` (default `qwen3:1.7b`). The response is `{"answer": str, "citations": [{chunk_id, file_id, page, section_title, similarity, excerpt}], "model": str}`; the prompt requires inline `[chunk_id]` citations and refuses when retrieved context is empty (in which case the chat model is not called).
+
+```bash
+curl -s -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the target maximum execution time for an SCT Inst Transaction?", "top_k": 5}' | jq .
+```
+
+`src/rag_service/chat.py` holds the `ChatClient` protocol and `OllamaChatClient`; `src/rag_service/qa.py` holds `AskRequest`, `AskResponse`, `Citation`, `build_messages`, and `QaService`. `main.py` creates clients in the FastAPI `lifespan` and exposes `get_qa_service` as a dependency so tests override it with deterministic fakes. `GET /health` returns `{"status": "ok"}`. Ollama failures in `POST /ask` map to HTTP errors: timeout -> `504`, Ollama non-2xx -> `502`, unreachable -> `503`. Timeouts are configurable via `OLLAMA_EMBEDDING_TIMEOUT` and `OLLAMA_CHAT_TIMEOUT` (default `300` seconds each). `OLLAMA_CHAT_THINK` (default `false`) controls the Ollama `think` flag so qwen3 does not spend minutes generating hidden reasoning tokens; set it to `true` to enable thinking.
 
 ## Testing rules
 
