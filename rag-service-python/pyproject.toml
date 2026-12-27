@@ -10,9 +10,14 @@ dependencies = [
     "pgvector",
     "psycopg[binary]",
     "pydantic-settings",
+    "pypdf",
     "sqlalchemy",
+    "tiktoken",
     "uvicorn[standard]",
 ]
+
+[project.scripts]
+ingest-pdf = "rag_service.ingest_cli:main"
 
 [dependency-groups]
 dev = [

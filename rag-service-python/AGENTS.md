@@ -19,7 +19,22 @@ uv run pytest tests/unit                 # unit tests only, no Docker
 uv run pytest                            # unit + integration tests (Docker required)
 uv run alembic upgrade head              # apply migrations to DB_URL (default local Postgres from compose)
 uv run uvicorn rag_service.main:app --port 8000
+uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Rulebook-v1.2.pdf --mode=DRY --skip=100 --show=10
+uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Rulebook-v1.2.pdf --mode=PROD
 ```
+
+## PDF ingestion CLI
+
+`ingest-pdf` (entry point `rag_service.ingest_cli:main`) reads a PDF with `pypdf`, splits it into token chunks with `tiktoken` (`cl100k_base`), and supports:
+
+- `--file <path>` — PDF file to ingest (required).
+- `--mode DRY|PROD` — `DRY` (default) prints selected chunks and never connects to Postgres/Ollama; `PROD` registers the file in `embedded_files` and stores chunks in `vector_store`.
+- `--chunk-tokens <int>` (default `500`) and `--chunk-overlap <int>` (default `50`).
+- `--skip <int>` (default `0`) and `--show <int>` (default `10`) — DRY mode only, select chunks after skipping.
+- `--batch-size <int>` (default `32`) — PROD mode embedding batch size.
+- `--model <name>` — overrides `OLLAMA_EMBEDDING_MODEL` for the `embedded_files.model_name` and embeddings.
+
+`ingest_pdf_prod` is idempotent per `(content_sha256, model_name)`; re-running with the same content and model skips ingestion, while a new model re-chunks and stores a new `embedded_files` row.
 
 ## Testing rules
 
@@ -59,6 +74,7 @@ uv run uvicorn rag_service.main:app --port 8000
 - `0001_enable_pgvector` runs `CREATE EXTENSION IF NOT EXISTS vector`.
 - `0002_create_vector_store` creates `public.vector_store` (`id uuid PRIMARY KEY`, `content text`, `metadata json`, `embedding vector(768)`) and HNSW cosine index `spring_ai_vector_index`.
 - `0003_create_embedded_files` creates `public.embedded_files` (`id uuid PRIMARY KEY`, `file_name text NOT NULL UNIQUE`, `content_sha256 text NOT NULL` with lowercase 64-hex check, `stored_at timestamptz NOT NULL DEFAULT now()`) plus an index on `content_sha256`. This table is Python-service ingestion bookkeeping; `rag-service` (Java) does not have it.
+- `0004_embedded_files_model_name` adds `model_name text NOT NULL` to `embedded_files`, drops the UNIQUE constraint on `file_name` and the old `content_sha256` index, and creates the UNIQUE index `embedded_files_content_sha256_model_name_uidx` on `(content_sha256, model_name)` so the same content can be re-embedded with a different model.
 - Keep the `vector_store` schema aligned with `rag-service` (`src/main/resources/db/migration/`) and with `EMBEDDING_DIMENSIONS` (768 for `nomic-embed-text`).
 - If you change embedding model dimensions, add a new migration, re-embed all documents, and update `EMBEDDING_DIMENSIONS`.
 
@@ -70,4 +86,4 @@ uv run uvicorn rag_service.main:app --port 8000
   - Stored JSON uses `doc.metadata.model_dump(mode="json", exclude_none=True)` (UUID becomes a string, `None` fields omitted); rows read back use `ChunkMetadata.model_validate(row["metadata"] or {})`.
 - `Document.metadata` is typed as `ChunkMetadata`; `pgvector` metadata is a Pydantic object in Python and JSON in Postgres.
 - Every chunk's `metadata["file_id"]` is the string form of the `embedded_files.id` it belongs to.
-- `src/rag_service/embedded_files.py` has `EmbeddedFile`, `compute_content_sha256(bytes)`, and `EmbeddedFilesRepository` (`find_by_file_name`, `find_by_content_sha256`, `register_if_absent`). Use `register_if_absent` to check whether a file was already embedded and to get its id; compare `content_sha256` to detect changed file content under the same file name.
+- `src/rag_service/embedded_files.py` has `EmbeddedFile` (including `model_name`), `compute_content_sha256(bytes)`, and `EmbeddedFilesRepository` (`find_by_file_name`, `find_by_content_sha256`, `find_by_content_sha256_and_model`, `register_if_absent`). `register_if_absent` is keyed on `(content_sha256, model_name)`; same content with a new model creates a new row, while an existing `(content_sha256, model_name)` returns `created=False`.
