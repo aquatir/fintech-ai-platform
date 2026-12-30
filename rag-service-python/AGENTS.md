@@ -5,10 +5,11 @@
 - Python 3.13 managed by `uv` (`.python-version`; `pyproject.toml` + `uv.lock`)
 - FastAPI + uvicorn, Pydantic settings
 - Explicit `psycopg` 3 + `pgvector` SQL (no ORM, no AI framework) for vector storage and cosine similarity search
-- Direct Ollama HTTP calls via `httpx` (`POST /api/embed` with `nomic-embed-text`, 768 dimensions; `POST /api/chat` with `qwen3:1.7b` by default)
+- Direct Ollama HTTP calls via `httpx` to host Ollama (`POST /api/embed` with `nomic-embed-text`, 768 dimensions; `POST /api/chat` with `qwen3:0.6b` by default, passing `options` `num_ctx=4096`, `num_predict=512`, `temperature=0.0`)
+- OpenTelemetry tracing exported to self-hosted Langfuse (`opentelemetry-api`, `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http`, `opentelemetry-instrumentation-fastapi`); disabled unless `LANGFUSE_ENABLED=true`
 - Alembic migrations under `alembic/versions/`; schema mirrors `rag-service` (Flyway)
 - Testing: pytest + Testcontainers (`pgvector/pgvector:pg19`)
-- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, Ollama on `11434` with `ollama-pull` pulling `nomic-embed-text` and `${OLLAMA_CHAT_MODEL:-qwen3:1.7b}`; Ollama defaults to `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=10m` to keep both embedding and chat models warm; this needs Docker memory >= 6 GB, otherwise set `OLLAMA_MAX_LOADED_MODELS=1` to avoid OOM kills)
+- Shared infrastructure: `../docker-compose.yml` (Postgres on host port `5433`, self-hosted Langfuse on host port `3000` with `langfuse-worker`, ClickHouse, Redis, MinIO, Langfuse Postgres). Ollama runs natively on the host at `http://localhost:11434` (not in Docker); required models `nomic-embed-text` and `qwen3:0.6b` (pull with `ollama pull ...` or `../pull-ollama-models.sh`)
 - Run locally: `../run-rag-service-python.sh` (FastAPI on port `8000`)
 
 ## Commands
@@ -39,7 +40,7 @@ uv run ingest-pdf --file=../corpus/regulatory/EPC004-16-2025-SCT-Instant-Ruleboo
 
 ## Q&A endpoint (`POST /ask`)
 
-`POST /ask` accepts `{"question": "...", "top_k": 5}` (`top_k` optional, `1..20`, default from `DEFAULT_TOP_K` / `Settings.default_top_k = 5`), retrieves top-K chunks from `vector_store` using `PgVectorStore.similarity_search`, and calls Ollama `/api/chat` with `OLLAMA_CHAT_MODEL` (default `qwen3:1.7b`). The response is `{"answer": str, "citations": [{chunk_id, file_id, page, section_title, similarity, excerpt}], "model": str}`; the prompt requires inline `[chunk_id]` citations and refuses when retrieved context is empty (in which case the chat model is not called).
+`POST /ask` accepts `{"question": "...", "top_k": 5}` (`top_k` optional, `1..20`, default from `DEFAULT_TOP_K` / `Settings.default_top_k = 5`), retrieves top-K chunks from `vector_store` using `Retriever.similarity_search` (`PgVectorStore`), and calls Ollama `/api/chat` with `OLLAMA_CHAT_MODEL` (default `qwen3:0.6b`). The response is `{"answer": str, "citations": [{chunk_id, file_id, page, section_title, similarity, excerpt}], "model": str}`; the prompt requires inline `[chunk_id]` citations and refuses when retrieved context is empty (in which case the chat model is not called).
 
 ```bash
 curl -s -X POST http://localhost:8000/ask \
@@ -47,7 +48,14 @@ curl -s -X POST http://localhost:8000/ask \
   -d '{"question": "What is the target maximum execution time for an SCT Inst Transaction?", "top_k": 5}' | jq .
 ```
 
-`src/rag_service/chat.py` holds the `ChatClient` protocol and `OllamaChatClient`; `src/rag_service/qa.py` holds `AskRequest`, `AskResponse`, `Citation`, `build_messages`, and `QaService`. `main.py` creates clients in the FastAPI `lifespan` and exposes `get_qa_service` as a dependency so tests override it with deterministic fakes. `GET /health` returns `{"status": "ok"}`. Ollama failures in `POST /ask` map to HTTP errors: timeout -> `504`, Ollama non-2xx -> `502`, unreachable -> `503`. Timeouts are configurable via `OLLAMA_EMBEDDING_TIMEOUT` and `OLLAMA_CHAT_TIMEOUT` (default `300` seconds each). `OLLAMA_CHAT_THINK` (default `false`) controls the Ollama `think` flag so qwen3 does not spend minutes generating hidden reasoning tokens; set it to `true` to enable thinking.
+`src/rag_service/chat.py` holds the `ChatClient` protocol, `ChatResult` (`content`, optional `input_tokens`/`output_tokens`), and `OllamaChatClient`; `src/rag_service/vector_store.py` holds `Document`, the `Retriever` protocol, and `PgVectorStore`; `src/rag_service/qa.py` holds `AskRequest`, `AskResponse`, `Citation`, `build_messages`, and pure `QaService` (no tracing imports); `src/rag_service/tracing.py` configures OpenTelemetry/Langfuse export, `json_attr`, and the protocol-preserving tracing wrappers (`TracedEmbeddingClient`, `TracedChatClient`, `TracedVectorStore`, `TracedQaService`). `main.py` builds the app via `create_app()` (configuring tracing before middleware is built), creates raw clients in the FastAPI `lifespan`, and wraps them as `TracedEmbeddingClient` -> `PgVectorStore` -> `TracedVectorStore`, `TracedChatClient`, and `TracedQaService(QaService(...))`; `get_qa_service` is a dependency so tests override it with deterministic fakes. `GET /health` returns `{"status": "ok"}`. Ollama failures in `POST /ask` map to HTTP errors: timeout -> `504`, Ollama non-2xx -> `502`, unreachable -> `503`. Timeouts are configurable via `OLLAMA_EMBEDDING_TIMEOUT` and `OLLAMA_CHAT_TIMEOUT` (default `300` seconds each). `OLLAMA_CHAT_THINK` (default `false`) controls the Ollama `think` flag so qwen3 does not spend minutes generating hidden reasoning tokens; set it to `true` to enable thinking. Ollama chat options are configurable via `OLLAMA_CHAT_NUM_CTX` (default `4096`), `OLLAMA_CHAT_NUM_PREDICT` (default `512`), and `OLLAMA_CHAT_TEMPERATURE` (default `0.0`).
+
+### Observability (Langfuse)
+
+- Settings: `LANGFUSE_ENABLED` (default `false`; `run-rag-service-python.sh` sets `true`), `LANGFUSE_BASE_URL` (default `http://localhost:3000`), `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID` (default `rag-service-python`), `OTEL_SERVICE_NAME` (default `rag-service-python`).
+- `tracing.configure_tracing(app, settings)` is a no-op unless enabled with a secret key; otherwise it creates a `TracerProvider` with a `BatchSpanProcessor` OTLPSpanExporter to `{LANGFUSE_BASE_URL}/api/public/otel/v1/traces` with headers `Authorization: Bearer <LANGFUSE_SECRET_KEY>`, `langfuse-project-id: <LANGFUSE_PROJECT_ID>`, `x-langfuse-ingestion-version: 4`, and instruments FastAPI.
+- Tracing wrappers in `tracing.py` keep `QaService`/adapters free of OpenTelemetry code: `TracedQaService` emits `ask`, `TracedVectorStore` emits `rag.retrieve` (`retriever`, chunk ids/similarities), `TracedEmbeddingClient` emits `rag.embed` (`embedding`) nested inside retrieval, and `TracedChatClient` emits `rag.generate` (`generation`, `gen_ai.system=ollama`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`/`output_tokens`, prompt and answer). Unit tests use `InMemorySpanExporter` with wrappers around fakes.
+- Self-hosted Langfuse UI: `http://localhost:3000`, login `admin@fintech.local` / `adminadmin`; headless-created keys `pk-lf-fintech-local` / `sk-lf-fintech-local`; project id `rag-service-python`.
 
 ## Testing rules
 
@@ -73,9 +81,9 @@ curl -s -X POST http://localhost:8000/ask \
   - `embedding_client` — stub by default; real `OllamaEmbeddingClient` when `TEST_OLLAMA=true`.
   - `vector_store`, `api_client`.
 - Individual test files must **not** create, start, stop, or otherwise manage Docker containers or run Alembic themselves. Request fixtures instead.
-- By default tests use `DeterministicEmbeddingClient` (768-dim hashed bag-of-words), so no Ollama is needed. To test against the Compose Ollama with real `nomic-embed-text`:
+- By default tests use `DeterministicEmbeddingClient` (768-dim hashed bag-of-words), so no Ollama is needed. To test against host Ollama with the real `nomic-embed-text`:
   ```bash
-  docker compose up -d
+  ./pull-ollama-models.sh
   cd rag-service-python && TEST_OLLAMA=true uv run pytest
   ```
   (`OLLAMA_BASE_URL` defaults to `http://localhost:11434`.) Tests must work in both modes.

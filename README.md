@@ -8,8 +8,9 @@ Learning monorepo for a fintech AI platform: RAG, evals, regulated AI, and agent
 - `rag-service/` — Java 25 / Spring Boot / Spring AI RAG service (Maven, Flyway).
 - `rag-service-python/` — Python 3.13 / FastAPI RAG service (`uv`, psycopg + pgvector, Alembic).
 - `.agents/plan/` — saved implementation plans.
-- `docker-compose.yml` — shared Postgres + pgvector and Ollama (`nomic-embed-text` embeddings, `qwen3:1.7b` chat by default).
+- `docker-compose.yml` — shared Postgres + pgvector and self-hosted Langfuse (web, worker, ClickHouse, Redis, MinIO, Postgres). Ollama runs natively on the host (`nomic-embed-text` embeddings, `qwen3:0.6b` chat by default).
 - `run-rag-service.sh`, `run-rag-service-python.sh` — start the shared infrastructure and one service.
+- `pull-ollama-models.sh` — check host Ollama and pull the required models.
 
 ## Python RAG service quickstart
 
@@ -21,50 +22,60 @@ The proper way to run the Python RAG service is from the repository root:
 ./run-rag-service-python.sh
 ```
 
-The script starts Postgres + Ollama with Docker Compose, waits for them to be
-healthy, waits for the model pull job, verifies Ollama is reachable, runs
-`uv sync` and `uv run alembic upgrade head`, then starts FastAPI on
-`http://localhost:8000`. Override defaults with environment variables such as
-`OLLAMA_CHAT_MODEL`, `RAG_POSTGRES_PORT`, `OLLAMA_PORT`, and `RAG_PYTHON_PORT`.
+The script starts Postgres and Langfuse with Docker Compose, waits for them to
+be healthy, checks that Ollama is running natively on this machine and pulls any
+missing models (`nomic-embed-text`, `qwen3:0.6b`), runs `uv sync` and
+`uv run alembic upgrade head`, then starts FastAPI on `http://localhost:8000`.
+Override defaults with environment variables such as `OLLAMA_CHAT_MODEL`,
+`RAG_POSTGRES_PORT`, `OLLAMA_PORT`, `RAG_PYTHON_PORT`, and `LANGFUSE_PORT`.
+
+Prerequisite: install Ollama from <https://ollama.com/download> and keep it
+running (open the Ollama app or run `ollama serve`). The app talks to it at
+`http://localhost:11434` by default (`OLLAMA_BASE_URL`).
+
+Langfuse is available at `http://localhost:3000` (sign in with
+`admin@fintech.local` / `adminadmin`). The first start takes 1–3 minutes while
+the Langfuse containers initialize. To disable tracing, set
+`LANGFUSE_ENABLED=false` before running the script.
 
 The manual steps below show the individual pieces (useful for debugging or
 running ingestion separately). All commands are run from the repository root
 unless stated otherwise.
 
-### 1. Start Docker Compose and load models (manual)
+### 1. Start Docker Compose and load Ollama models (manual)
 
-Run Compose from the repository root (or pass `-p fintech-ai-platform` / set
-`COMPOSE_PROJECT_NAME=fintech-ai-platform`) so it uses the same Compose project
-and volumes as the helper scripts:
-
-```bash
-docker compose up -d
-```
-
-The one-shot `ollama-pull` service automatically pulls the embedding model
-(`nomic-embed-text`) and the chat model (`${OLLAMA_CHAT_MODEL:-qwen3:1.7b}`).
-Ollama defaults to `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=10m` so
-both embedding and chat models stay warm. This requires Docker Desktop memory
-of at least 6 GB; if Docker has only ~3 GB, restart Ollama with
-`OLLAMA_MAX_LOADED_MODELS=1` to avoid OOM kills.
-Wait for it to finish and verify the models:
+Ollama runs natively on the host (not in Docker), so on macOS it uses the
+Apple GPU. Start it once (open the Ollama app or run `ollama serve`), then pull
+the models the services use:
 
 ```bash
-docker compose logs -f ollama-pull
-docker compose exec ollama ollama list
+ollama pull nomic-embed-text
+ollama pull qwen3:0.6b
+ollama list
 ```
 
-Or pull both models explicitly with the shell script:
+Or let the helper script check and pull both required models:
 
 ```bash
 ./pull-ollama-models.sh
 ```
 
-It starts Ollama if needed, waits for it to be healthy, pulls
-`nomic-embed-text` and `${OLLAMA_CHAT_MODEL:-qwen3:1.7b}`, and lists the
-available models.
+It waits for Ollama at `OLLAMA_BASE_URL` (default `http://localhost:11434`),
+pulls `nomic-embed-text` and `${OLLAMA_CHAT_MODEL:-qwen3:0.6b}` if missing, and
+lists the available models.
 
-Then prepare the Python service (first time or after dependency/migration changes):
+Then start Postgres and Langfuse with Docker Compose (run from the repository
+root, or pass `-p fintech-ai-platform` / set `COMPOSE_PROJECT_NAME=fintech-ai-platform`
+so it uses the same Compose project and volumes as the helper scripts):
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+Wait until `fintech-langfuse-web` is healthy (the first start can take 1–3
+minutes), then prepare the Python service (first time or after
+dependency/migration changes):
 
 ```bash
 cd rag-service-python
@@ -100,7 +111,7 @@ uv run ingest-pdf \
   --chunk-overlap=50
 ```
 
-Ingestion is idempotent per `(content_sha256, model_name)`. To ingest with a different embedding model, pass `--model <model-name>` (the model must be pulled into Ollama first). On CPU-only Docker, batches default to 8 chunks; adjust with `--batch-size` and the embedding HTTP timeout with `OLLAMA_EMBEDDING_TIMEOUT` (default `300` seconds). If a batch fails, the partial `embedded_files` row and chunks are cleaned up automatically.
+Ingestion is idempotent per `(content_sha256, model_name)`. To ingest with a different embedding model, pass `--model <model-name>` (the model must be pulled into Ollama first). Batches default to 8 chunks; adjust with `--batch-size` and the embedding HTTP timeout with `OLLAMA_EMBEDDING_TIMEOUT` (default `300` seconds). If a batch fails, the partial `embedded_files` row and chunks are cleaned up automatically.
 
 ### 4. Delete ingested data
 
@@ -115,12 +126,41 @@ uv run ingest-pdf \
 
 Use `--model <model-name>` if the data was ingested with a non-default embedding model (default is `nomic-embed-text`).
 
+### Observability with Langfuse
+
+Self-hosted Langfuse runs in Docker Compose:
+
+- UI: `http://localhost:3000` (login `admin@fintech.local` / password `adminadmin`)
+- `langfuse-web` (port 3000) receives OTLP traces on `/api/public/otel/v1/traces`
+- `langfuse-worker` processes ingested events
+- `langfuse-clickhouse` stores traces/observations, `langfuse-postgres` stores app metadata, `langfuse-redis` is the job queue, `langfuse-minio` stores uploaded events/media
+
+The FastAPI service sends OpenTelemetry traces to Langfuse when
+`LANGFUSE_ENABLED=true` (default in `run-rag-service-python.sh`). The OTLP
+exporter uses `LANGFUSE_BASE_URL` (`http://localhost:3000`),
+`LANGFUSE_SECRET_KEY` (`sk-lf-fintech-local`), and `LANGFUSE_PROJECT_ID`
+(`rag-service-python`). Each `POST /ask` produces one trace with `rag.embed`,
+`rag.retrieve`, and `rag.generate` observations, including the question,
+retrieved chunks, prompt, answer, token usage, and latency.
+
+```bash
+./run-rag-service-python.sh
+curl -sS --max-time 300 -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the total possible legal time for an SCT Inst Transaction?", "top_k": 5}' | python3 -m json.tool
+# Open http://localhost:3000 -> Traces
+```
+
+The data is persisted in Docker volumes (`langfuse_*`). To reset it, stop the
+stack and remove the volumes with `docker compose down -v`.
+
 ### Performance notes
 
-- Retrieval (embedding + HNSW search) is fast; most of the latency is Ollama running the chat model on CPU.
-- Docker Desktop is configured for 6 CPUs / 6 GB RAM (check with `docker info`). With both models kept loaded, `/ask` avoids reloading the 1.9 GB chat model and 0.4 GB embedding model on each request. If you reduce Docker memory below 6 GB, set `OLLAMA_MAX_LOADED_MODELS=1`.
-- `OLLAMA_CHAT_THINK=false` (default) disables qwen3 thinking; set `OLLAMA_CHAT_THINK=true` if you want the reasoning trace (slower on CPU).
-- Reduce prompt size with `top_k` (`2`–`3`) for `/ask`, or ingest smaller chunks (`--chunk-tokens 300`).
+- Ollama now runs natively on the macOS host, so inference uses the Apple GPU (Metal) instead of a Linux VM in Docker.
+- The default chat model is `qwen3:0.6b` (~520 MB), much faster than `qwen3:1.7b` on this machine.
+- `POST /ask` passes Ollama `options`: `num_ctx=4096`, `num_predict=512`, and `temperature=0.0` (override with `OLLAMA_CHAT_NUM_CTX`, `OLLAMA_CHAT_NUM_PREDICT`, `OLLAMA_CHAT_TEMPERATURE`).
+- `default_top_k` is `5`; reduce it with `top_k` (`2`–`3`) for `/ask` if you want less prompt prefill, or ingest smaller chunks (`--chunk-tokens 300`).
+- `OLLAMA_CHAT_THINK=false` (default) disables qwen3 thinking; set `OLLAMA_CHAT_THINK=true` if you want the reasoning trace.
 
 ## AI plans
 

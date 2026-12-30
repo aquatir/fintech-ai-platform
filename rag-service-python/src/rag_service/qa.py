@@ -3,7 +3,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from rag_service.chat import ChatClient
-from rag_service.vector_store import Document, PgVectorStore
+from rag_service.vector_store import Document, Retriever
 
 NO_CONTEXT_ANSWER = "I cannot answer that based on the available documents."
 
@@ -76,13 +76,17 @@ def build_messages(question: str, documents: list[Document]) -> list[dict[str, s
 class QaService:
     def __init__(
         self,
-        vector_store: PgVectorStore,
+        vector_store: Retriever,
         chat_client: ChatClient,
         default_top_k: int = 5,
     ) -> None:
         self._vector_store = vector_store
         self._chat_client = chat_client
         self._default_top_k = default_top_k
+
+    @property
+    def default_top_k(self) -> int:
+        return self._default_top_k
 
     def ask(self, question: str, top_k: int | None = None) -> AskResponse:
         limit = top_k if top_k is not None else self._default_top_k
@@ -95,7 +99,7 @@ class QaService:
             )
 
         messages = build_messages(question, documents)
-        answer = self._chat_client.chat(messages)
+        result = self._chat_client.chat(messages)
 
         citations = [
             Citation(
@@ -109,7 +113,7 @@ class QaService:
             for document in documents
         ]
         return AskResponse(
-            answer=answer,
+            answer=result.content,
             citations=citations,
             model=self._chat_client.model,
         )
