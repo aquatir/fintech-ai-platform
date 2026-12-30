@@ -22,21 +22,11 @@ from rag_service.vector_store import Document
 class FakeVectorStore:
     def __init__(self, documents: list[Document]) -> None:
         self._documents = documents
-        self.embed_queries: list[str] = []
-        self.search_calls: list[tuple[list[float], int]] = []
-
-    def embed_query(self, query: str) -> list[float]:
-        self.embed_queries.append(query)
-        return [1.0, 0.0]
-
-    def search_by_embedding(
-        self, query_embedding: list[float], top_k: int = 5
-    ) -> list[Document]:
-        self.search_calls.append((query_embedding, top_k))
-        return self._documents[:top_k]
+        self.calls: list[tuple[str, int]] = []
 
     def similarity_search(self, query: str, top_k: int = 5) -> list[Document]:
-        return self.search_by_embedding(self.embed_query(query), top_k=top_k)
+        self.calls.append((query, top_k))
+        return self._documents[:top_k]
 
 
 class FakeChatClient:
@@ -110,8 +100,7 @@ def test_qa_service_returns_answer_and_citations() -> None:
 
     response = service.ask("What is the execution time?", top_k=3)
 
-    assert vector_store.embed_queries == ["What is the execution time?"]
-    assert vector_store.search_calls == [([1.0, 0.0], 3)]
+    assert vector_store.calls == [("What is the execution time?", 3)]
     assert len(chat_client.calls) == 1
     assert response.answer == "Answer [chunk-00001]"
     assert response.model == "fake-model"

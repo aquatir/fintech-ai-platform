@@ -1,5 +1,6 @@
 import uuid
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -16,6 +17,10 @@ class Document:
     metadata: ChunkMetadata
     id: uuid.UUID = field(default_factory=uuid.uuid4)
     similarity: float | None = None
+
+
+class Retriever(Protocol):
+    def similarity_search(self, query: str, top_k: int = 5) -> list[Document]: ...
 
 
 class PgVectorStore:

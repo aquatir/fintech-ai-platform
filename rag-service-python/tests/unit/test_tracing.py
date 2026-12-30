@@ -12,6 +12,10 @@ from rag_service.config import Settings
 from rag_service.metadata import ChunkMetadata
 from rag_service.qa import QaService
 from rag_service.tracing import (
+    TracedChatClient,
+    TracedEmbeddingClient,
+    TracedQaService,
+    TracedVectorStore,
     configure_tracing,
     is_tracing_enabled,
     json_attr,
@@ -20,18 +24,26 @@ from rag_service.tracing import (
 from rag_service.vector_store import Document
 
 
-class FakeVectorStore:
-    embedding_model = "nomic-embed-text"
+class FakeEmbeddingClient:
+    model = "nomic-embed-text"
+    dimensions = 2
 
-    def __init__(self, documents: list[Document]) -> None:
-        self._documents = documents
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in texts]
 
-    def embed_query(self, query: str) -> list[float]:
+    def embed_one(self, text: str) -> list[float]:
         return [1.0, 0.0]
 
-    def search_by_embedding(
-        self, query_embedding: list[float], top_k: int = 5
-    ) -> list[Document]:
+
+class FakeVectorStore:
+    def __init__(
+        self, documents: list[Document], embedding_client: FakeEmbeddingClient
+    ) -> None:
+        self._documents = documents
+        self._embedding_client = embedding_client
+
+    def similarity_search(self, query: str, top_k: int = 5) -> list[Document]:
+        self._embedding_client.embed_one(query)
         return self._documents[:top_k]
 
 
@@ -59,16 +71,28 @@ def make_document() -> Document:
     )
 
 
-def test_qa_service_emits_rag_spans() -> None:
+def build_traced_service(
+    documents: list[Document],
+) -> tuple[TracedQaService, TracerProvider, InMemorySpanExporter]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer("test")
-    service = QaService(
-        vector_store=FakeVectorStore([make_document()]),
-        chat_client=FakeChatClient(),
-        tracer=tracer,
+
+    embedding_client = TracedEmbeddingClient(FakeEmbeddingClient(), tracer)
+    vector_store = TracedVectorStore(
+        FakeVectorStore(documents, embedding_client), tracer
     )
+    chat_client = TracedChatClient(FakeChatClient(), tracer)
+    service = TracedQaService(
+        QaService(vector_store=vector_store, chat_client=chat_client),
+        tracer,
+    )
+    return service, provider, exporter
+
+
+def test_traced_qa_service_emits_rag_spans() -> None:
+    service, provider, exporter = build_traced_service([make_document()])
 
     response = service.ask("What is the execution time?", top_k=5)
     provider.shutdown()
@@ -85,12 +109,13 @@ def test_qa_service_emits_rag_spans() -> None:
     ask_output = json.loads(ask_span.attributes["langfuse.observation.output"])
     assert ask_output["answer"] == "Answer [chunk-00001]"
 
-    for child_name in ("rag.embed", "rag.retrieve", "rag.generate"):
-        child = spans[child_name]
-        assert child.parent is not None
-        assert child.parent.span_id == ask_span.context.span_id
+    retrieve_span = spans["rag.retrieve"]
+    assert retrieve_span.parent is not None
+    assert retrieve_span.parent.span_id == ask_span.context.span_id
 
     embed_span = spans["rag.embed"]
+    assert embed_span.parent is not None
+    assert embed_span.parent.span_id == retrieve_span.context.span_id
     assert embed_span.attributes["langfuse.observation.type"] == "embedding"
     assert (
         embed_span.attributes["langfuse.observation.model.name"]
@@ -100,7 +125,6 @@ def test_qa_service_emits_rag_spans() -> None:
         "What is the execution time?"
     )
 
-    retrieve_span = spans["rag.retrieve"]
     assert retrieve_span.attributes["langfuse.observation.type"] == "retriever"
     retrieve_output = json.loads(
         retrieve_span.attributes["langfuse.observation.output"]
@@ -115,6 +139,8 @@ def test_qa_service_emits_rag_spans() -> None:
     ]
 
     generate_span = spans["rag.generate"]
+    assert generate_span.parent is not None
+    assert generate_span.parent.span_id == ask_span.context.span_id
     assert generate_span.attributes["langfuse.observation.type"] == "generation"
     assert generate_span.attributes["gen_ai.system"] == "ollama"
     assert generate_span.attributes["gen_ai.request.model"] == "qwen3:0.6b"
@@ -127,19 +153,13 @@ def test_qa_service_emits_rag_spans() -> None:
     assert [message["role"] for message in prompt] == ["system", "user"]
 
 
-def test_qa_service_without_documents_still_emits_embed_and_retrieve() -> None:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    service = QaService(
-        vector_store=FakeVectorStore([]),
-        chat_client=FakeChatClient(),
-        tracer=provider.get_tracer("test"),
-    )
+def test_traced_qa_service_without_documents_skips_generate() -> None:
+    service, provider, exporter = build_traced_service([])
 
-    service.ask("Something unrelated")
+    response = service.ask("Something unrelated")
     provider.shutdown()
 
+    assert response.citations == []
     names = {span.name for span in exporter.get_finished_spans()}
     assert names == {"ask", "rag.embed", "rag.retrieve"}
 

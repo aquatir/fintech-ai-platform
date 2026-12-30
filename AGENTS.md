@@ -83,7 +83,7 @@ uv run uvicorn rag_service.main:app --port 8000
 
 - `GET /hello` returns `Hello, World`.
 - Explicit SQL vector store (`src/rag_service/vector_store.py`) with `psycopg` + `pgvector`; embeddings via direct Ollama HTTP calls (`src/rag_service/embeddings.py`) to host Ollama; settings from env (`DB_URL`, `OLLAMA_BASE_URL`, `OLLAMA_EMBEDDING_MODEL`, `OLLAMA_CHAT_MODEL` default `qwen3:0.6b`, `OLLAMA_CHAT_NUM_CTX`, `OLLAMA_CHAT_NUM_PREDICT`, `OLLAMA_CHAT_TEMPERATURE`, `EMBEDDING_DIMENSIONS`, `DEFAULT_TOP_K` default `5`, `RAG_POSTGRES_PORT`, `OLLAMA_PORT`, `RAG_PYTHON_PORT` default `8000`, `LANGFUSE_ENABLED`, `LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID`, `OTEL_SERVICE_NAME`).
-- `POST /ask` emits OpenTelemetry spans (`ask` -> `rag.embed`, `rag.retrieve`, `rag.generate`) via `src/rag_service/tracing.py`; when `LANGFUSE_ENABLED=true` they are exported over OTLP/HTTP to self-hosted Langfuse at `http://localhost:3000/api/public/otel/v1/traces`. FastAPI is auto-instrumented for HTTP spans.
+- `POST /ask` emits OpenTelemetry spans (`ask` -> `rag.retrieve` (with nested `rag.embed`) and `rag.generate`) via protocol-preserving wrappers in `src/rag_service/tracing.py` composed in `main.py`; when `LANGFUSE_ENABLED=true` they are exported over OTLP/HTTP to self-hosted Langfuse at `http://localhost:3000/api/public/otel/v1/traces`. FastAPI is auto-instrumented for HTTP spans.
 - Integration tests live in `tests/integration/` and share Testcontainers/Alembic fixtures in `tests/integration/conftest.py`. Default mode uses `DeterministicEmbeddingClient`; set `TEST_OLLAMA=true` (with host Ollama running and models pulled via `./pull-ollama-models.sh`) to use the real host Ollama `nomic-embed-text` model.
 
 ## Plans

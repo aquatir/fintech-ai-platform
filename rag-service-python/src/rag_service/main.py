@@ -4,25 +4,33 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
+from opentelemetry import trace
 
 from rag_service.chat import OllamaChatClient
 from rag_service.config import Settings, get_settings
 from rag_service.embeddings import OllamaEmbeddingClient
 from rag_service.qa import AskRequest, AskResponse, QaService
-from rag_service.tracing import configure_tracing
+from rag_service.tracing import (
+    TracedChatClient,
+    TracedEmbeddingClient,
+    TracedQaService,
+    TracedVectorStore,
+    configure_tracing,
+)
 from rag_service.vector_store import PgVectorStore
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    embedding_client = OllamaEmbeddingClient(
+    tracer = trace.get_tracer("rag_service")
+    raw_embedding_client = OllamaEmbeddingClient(
         base_url=settings.ollama_base_url,
         model=settings.ollama_embedding_model,
         dimensions=settings.embedding_dimensions,
         timeout=settings.ollama_embedding_timeout,
     )
-    chat_client = OllamaChatClient(
+    raw_chat_client = OllamaChatClient(
         base_url=settings.ollama_base_url,
         model=settings.ollama_chat_model,
         timeout=settings.ollama_chat_timeout,
@@ -31,18 +39,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         num_predict=settings.ollama_chat_num_predict,
         temperature=settings.ollama_chat_temperature,
     )
-    app.state.qa_service = QaService(
-        vector_store=PgVectorStore(settings.db_url, embedding_client),
-        chat_client=chat_client,
-        default_top_k=settings.default_top_k,
+    embedding_client = TracedEmbeddingClient(raw_embedding_client, tracer)
+    chat_client = TracedChatClient(raw_chat_client, tracer)
+    vector_store = TracedVectorStore(
+        PgVectorStore(settings.db_url, embedding_client), tracer
     )
-    app.state.embedding_client = embedding_client
-    app.state.chat_client = chat_client
+    app.state.qa_service = TracedQaService(
+        QaService(
+            vector_store=vector_store,
+            chat_client=chat_client,
+            default_top_k=settings.default_top_k,
+        ),
+        tracer,
+    )
+    app.state.embedding_client = raw_embedding_client
+    app.state.chat_client = raw_chat_client
     try:
         yield
     finally:
-        embedding_client.close()
-        chat_client.close()
+        raw_embedding_client.close()
+        raw_chat_client.close()
         tracer_provider = getattr(app.state, "tracer_provider", None)
         if tracer_provider is not None:
             tracer_provider.shutdown()
@@ -58,7 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 app = create_app()
 
 
-def get_qa_service(request: Request) -> QaService:
+def get_qa_service(request: Request) -> QaService | TracedQaService:
     return request.app.state.qa_service
 
 
@@ -75,7 +91,7 @@ def hello() -> str:
 @app.post("/ask", response_model=AskResponse)
 def ask(
     payload: AskRequest,
-    qa_service: QaService = Depends(get_qa_service),
+    qa_service: QaService | TracedQaService = Depends(get_qa_service),
 ) -> AskResponse:
     try:
         return qa_service.ask(payload.question, top_k=payload.top_k)
