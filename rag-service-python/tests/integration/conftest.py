@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from testcontainers.community.postgres import PostgresContainer
 
 from alembic import command
-from rag_service.chat import ChatClient, OllamaChatClient
+from rag_service.chat import ChatClient, ChatResult, OllamaChatClient
 from rag_service.config import Settings
 from rag_service.embeddings import EmbeddingClient, OllamaEmbeddingClient
 from rag_service.main import app, get_qa_service
@@ -73,15 +73,19 @@ class DeterministicChatClient:
     def model(self) -> str:
         return self._model
 
-    def chat(self, messages: list[dict[str, str]]) -> str:
+    def chat(self, messages: list[dict[str, str]]) -> ChatResult:
         prompt = messages[-1]["content"] if messages else ""
         chunk_ids = list(
             dict.fromkeys(re.findall(r"\[(chunk-[0-9a-z-]+)\]", prompt))
         )
         if not chunk_ids:
-            return "Deterministic answer with no citations."
+            return ChatResult(content="Deterministic answer with no citations.")
         citations = ", ".join(f"[{chunk_id}]" for chunk_id in chunk_ids[:3])
-        return f"Deterministic answer based on {citations}"
+        return ChatResult(
+            content=f"Deterministic answer based on {citations}",
+            input_tokens=len(prompt.split()),
+            output_tokens=5,
+        )
 
 
 @pytest.fixture(scope="session")

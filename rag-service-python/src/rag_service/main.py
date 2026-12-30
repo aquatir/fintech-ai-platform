@@ -6,9 +6,10 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from rag_service.chat import OllamaChatClient
-from rag_service.config import get_settings
+from rag_service.config import Settings, get_settings
 from rag_service.embeddings import OllamaEmbeddingClient
 from rag_service.qa import AskRequest, AskResponse, QaService
+from rag_service.tracing import configure_tracing
 from rag_service.vector_store import PgVectorStore
 
 
@@ -26,6 +27,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         model=settings.ollama_chat_model,
         timeout=settings.ollama_chat_timeout,
         think=settings.ollama_chat_think,
+        num_ctx=settings.ollama_chat_num_ctx,
+        num_predict=settings.ollama_chat_num_predict,
+        temperature=settings.ollama_chat_temperature,
     )
     app.state.qa_service = QaService(
         vector_store=PgVectorStore(settings.db_url, embedding_client),
@@ -39,9 +43,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         embedding_client.close()
         chat_client.close()
+        tracer_provider = getattr(app.state, "tracer_provider", None)
+        if tracer_provider is not None:
+            tracer_provider.shutdown()
 
 
-app = FastAPI(title="rag-service-python", lifespan=lifespan)
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    app = FastAPI(title="rag-service-python", lifespan=lifespan)
+    app.state.tracer_provider = configure_tracing(app, settings)
+    return app
+
+
+app = create_app()
 
 
 def get_qa_service(request: Request) -> QaService:

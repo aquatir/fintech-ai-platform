@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from rag_service.chat import OllamaChatClient
+from rag_service.chat import ChatResult, OllamaChatClient
 from rag_service.main import app, get_qa_service
 from rag_service.metadata import ChunkMetadata
 from rag_service.qa import (
@@ -22,11 +22,21 @@ from rag_service.vector_store import Document
 class FakeVectorStore:
     def __init__(self, documents: list[Document]) -> None:
         self._documents = documents
-        self.calls: list[tuple[str, int]] = []
+        self.embed_queries: list[str] = []
+        self.search_calls: list[tuple[list[float], int]] = []
+
+    def embed_query(self, query: str) -> list[float]:
+        self.embed_queries.append(query)
+        return [1.0, 0.0]
+
+    def search_by_embedding(
+        self, query_embedding: list[float], top_k: int = 5
+    ) -> list[Document]:
+        self.search_calls.append((query_embedding, top_k))
+        return self._documents[:top_k]
 
     def similarity_search(self, query: str, top_k: int = 5) -> list[Document]:
-        self.calls.append((query, top_k))
-        return self._documents[:top_k]
+        return self.search_by_embedding(self.embed_query(query), top_k=top_k)
 
 
 class FakeChatClient:
@@ -34,18 +44,26 @@ class FakeChatClient:
         self,
         response: str = "Answer [chunk-00001]",
         model: str = "fake-model",
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
     ) -> None:
         self._response = response
         self._model = model
+        self._input_tokens = input_tokens
+        self._output_tokens = output_tokens
         self.calls: list[list[dict[str, str]]] = []
 
     @property
     def model(self) -> str:
         return self._model
 
-    def chat(self, messages: list[dict[str, str]]) -> str:
+    def chat(self, messages: list[dict[str, str]]) -> ChatResult:
         self.calls.append(messages)
-        return self._response
+        return ChatResult(
+            content=self._response,
+            input_tokens=self._input_tokens,
+            output_tokens=self._output_tokens,
+        )
 
 
 def make_document(
@@ -92,7 +110,8 @@ def test_qa_service_returns_answer_and_citations() -> None:
 
     response = service.ask("What is the execution time?", top_k=3)
 
-    assert vector_store.calls == [("What is the execution time?", 3)]
+    assert vector_store.embed_queries == ["What is the execution time?"]
+    assert vector_store.search_calls == [([1.0, 0.0], 3)]
     assert len(chat_client.calls) == 1
     assert response.answer == "Answer [chunk-00001]"
     assert response.model == "fake-model"
@@ -132,6 +151,7 @@ def test_ask_request_validation() -> None:
     request = AskRequest(question="  hi  ", top_k=3)
     assert request.question == "hi"
     assert request.top_k == 3
+    assert AskRequest(question="hi").top_k == 5
 
 
 def test_ollama_chat_client_sends_expected_request_and_parses_answer() -> None:
@@ -145,22 +165,68 @@ def test_ollama_chat_client_sends_expected_request_and_parses_answer() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     chat_client = OllamaChatClient(
         base_url="http://ollama:11434/",
-        model="qwen3:1.7b",
+        model="qwen3:0.6b",
         client=http_client,
     )
     messages = [{"role": "user", "content": "hi"}]
     try:
-        assert chat_client.model == "qwen3:1.7b"
-        assert chat_client.chat(messages) == "ok"
+        assert chat_client.model == "qwen3:0.6b"
+        result = chat_client.chat(messages)
     finally:
         http_client.close()
 
+    assert result.content == "ok"
+    assert result.input_tokens is None
+    assert result.output_tokens is None
     assert captured["url"] == "http://ollama:11434/api/chat"
     assert captured["payload"] == {
-        "model": "qwen3:1.7b",
+        "model": "qwen3:0.6b",
         "messages": messages,
         "stream": False,
         "think": False,
+        "options": {
+            "num_ctx": 4096,
+            "num_predict": 512,
+            "temperature": 0.0,
+        },
+    }
+
+
+def test_ollama_chat_client_passes_options_and_parses_usage() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "message": {"content": "ok"},
+                "prompt_eval_count": 123,
+                "eval_count": 45,
+            },
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    chat_client = OllamaChatClient(
+        base_url="http://ollama:11434",
+        model="qwen3:0.6b",
+        num_ctx=2048,
+        num_predict=128,
+        temperature=0.2,
+        client=http_client,
+    )
+    try:
+        result = chat_client.chat([{"role": "user", "content": "hi"}])
+    finally:
+        http_client.close()
+
+    assert result.content == "ok"
+    assert result.input_tokens == 123
+    assert result.output_tokens == 45
+    assert captured["payload"]["options"] == {
+        "num_ctx": 2048,
+        "num_predict": 128,
+        "temperature": 0.2,
     }
 
 
@@ -171,7 +237,7 @@ def test_ollama_chat_client_rejects_unexpected_payload() -> None:
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     chat_client = OllamaChatClient(
         base_url="http://ollama:11434",
-        model="qwen3:1.7b",
+        model="qwen3:0.6b",
         client=http_client,
     )
     try:

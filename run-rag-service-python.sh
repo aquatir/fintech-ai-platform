@@ -9,9 +9,16 @@ export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-fintech-ai-platform}"
 
 export DB_URL="${DB_URL:-postgresql://rag:rag@localhost:${RAG_POSTGRES_PORT:-5433}/rag}"
 export OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://localhost:${OLLAMA_PORT:-11434}}"
+export OLLAMA_CHAT_MODEL="${OLLAMA_CHAT_MODEL:-qwen3:0.6b}"
+export LANGFUSE_PORT="${LANGFUSE_PORT:-3000}"
+export LANGFUSE_ENABLED="${LANGFUSE_ENABLED:-true}"
+export LANGFUSE_BASE_URL="${LANGFUSE_BASE_URL:-http://localhost:${LANGFUSE_PORT}}"
+export LANGFUSE_PUBLIC_KEY="${LANGFUSE_PUBLIC_KEY:-pk-lf-fintech-local}"
+export LANGFUSE_SECRET_KEY="${LANGFUSE_SECRET_KEY:-sk-lf-fintech-local}"
+export LANGFUSE_PROJECT_ID="${LANGFUSE_PROJECT_ID:-rag-service-python}"
 
-echo "Starting Postgres (pgvector) and Ollama with docker compose..."
-docker compose up -d
+echo "Starting Postgres (pgvector) and Langfuse with docker compose..."
+docker compose up -d --remove-orphans
 
 compose_service_container_id() {
   local service="$1"
@@ -58,48 +65,12 @@ wait_for_healthy() {
   done
 }
 
-wait_for_completion() {
-  local service="$1"
-  local timeout_seconds="${2:-600}"
-  local elapsed=0
-  local container_id status exit_code
-
-  while true; do
-    container_id="$(compose_service_container_id "$service")"
-    if [ -n "$container_id" ]; then
-      status="$(docker inspect -f '{{.State.Status}}' "$container_id" 2>/dev/null || echo unknown)"
-      exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$container_id" 2>/dev/null || echo 1)"
-      if [ "$status" = "exited" ] && [ "$exit_code" = "0" ]; then
-        echo "Service '$service' completed successfully."
-        return 0
-      fi
-      if [ "$status" = "exited" ]; then
-        echo "Service '$service' failed with exit code $exit_code." >&2
-        docker compose logs --tail=50 "$service" >&2 || true
-        exit 1
-      fi
-    fi
-
-    if [ "$elapsed" -ge "$timeout_seconds" ]; then
-      echo "Timed out waiting for service '$service' to complete." >&2
-      docker compose logs --tail=50 "$service" >&2 || true
-      exit 1
-    fi
-
-    sleep 2
-    elapsed=$((elapsed + 2))
-  done
-}
-
 wait_for_healthy postgres 60
-wait_for_healthy ollama 120
-wait_for_completion ollama-pull 600
+wait_for_healthy langfuse-web 420
 
-if ! curl -fsS --max-time 3 "$OLLAMA_BASE_URL/api/tags" >/dev/null 2>&1; then
-  echo "Ollama is not reachable at $OLLAMA_BASE_URL." >&2
-  exit 1
-fi
-echo "Ollama is reachable at $OLLAMA_BASE_URL with nomic-embed-text available."
+"$SCRIPT_DIR/pull-ollama-models.sh"
+
+echo "Langfuse UI: $LANGFUSE_BASE_URL (login: admin@fintech.local / adminadmin)"
 
 cd "$SCRIPT_DIR/rag-service-python"
 echo "Syncing Python environment with uv..."

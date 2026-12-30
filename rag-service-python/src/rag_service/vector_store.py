@@ -60,9 +60,20 @@ class PgVectorStore:
 
         return inserted_ids
 
-    def similarity_search(self, query: str, top_k: int = 5) -> list[Document]:
-        query_embedding = self._embedding_client.embed_one(query)
+    @property
+    def embedding_model(self) -> str | None:
+        model = getattr(self._embedding_client, "model", None)
+        return model if isinstance(model, str) else None
 
+    def embed_query(self, query: str) -> list[float]:
+        return self._embedding_client.embed_one(query)
+
+    def similarity_search(self, query: str, top_k: int = 5) -> list[Document]:
+        return self.search_by_embedding(self.embed_query(query), top_k=top_k)
+
+    def search_by_embedding(
+        self, query_embedding: list[float], top_k: int = 5
+    ) -> list[Document]:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
